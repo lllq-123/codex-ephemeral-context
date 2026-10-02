@@ -1,0 +1,146 @@
+From 87ce208c063167164853411c4844ddc34996764e Mon Sep 17 00:00:00 2001
+From: Chatty Codex Builder <chatty-codex-builder@localhost>
+Date: Mon, 31 Aug 2026 19:59:20 +0800
+Subject: [PATCH 3/3] chatty: force local compaction for private context
+
+---
+ codex-rs/core/src/compact.rs       |  9 +++++
+ codex-rs/core/src/compact_tests.rs | 56 ++++++++++++++++++++++++++++++
+ codex-rs/core/src/session/turn.rs  |  4 ++-
+ codex-rs/core/src/tasks/compact.rs |  4 ++-
+ 4 files changed, 71 insertions(+), 2 deletions(-)
+
+diff --git a/codex-rs/core/src/compact.rs b/codex-rs/core/src/compact.rs
+index 7d176dd..f8314d3 100644
+--- a/codex-rs/core/src/compact.rs
++++ b/codex-rs/core/src/compact.rs
+@@ -108,6 +108,15 @@ pub(crate) async fn build_compaction_initial_context(
+     }
+ }
+ 
++pub(crate) fn chatty_compaction_support(
++    _provider_support: codex_model_provider::RemoteCompactionSupport,
++) -> codex_model_provider::RemoteCompactionSupport {
++    // Chatty's private developer-context ABI is preserved by the local
++    // compaction path below. Upstream remote compaction deliberately drops
++    // developer messages, so this private binary must never select it.
++    codex_model_provider::RemoteCompactionSupport::Unsupported
++}
++
+ pub(crate) async fn run_inline_auto_compact_task(
+     sess: Arc<Session>,
+     turn_context: Arc<TurnContext>,
+diff --git a/codex-rs/core/src/compact_tests.rs b/codex-rs/core/src/compact_tests.rs
+index 7505ad2..3a1c262 100644
+--- a/codex-rs/core/src/compact_tests.rs
++++ b/codex-rs/core/src/compact_tests.rs
+@@ -11,6 +11,7 @@ use codex_history::CodexHarnessMetadata;
+ use codex_history::ResponseItemEnvelope;
+ use codex_login::CodexAuth;
+ use codex_model_provider_info::ModelProviderInfo;
++use codex_model_provider::RemoteCompactionSupport;
+ use codex_protocol::ResponseItemId;
+ use codex_protocol::models::ContentItemKind;
+ use codex_protocol::models::DEFAULT_IMAGE_DETAIL;
+@@ -282,6 +283,14 @@ fn message_text(envelope: &ResponseItemEnvelope) -> Option<String> {
+     content_items_to_text(content)
+ }
+ 
++#[test]
++fn chatty_private_binary_always_uses_local_compaction() {
++    assert_eq!(
++        chatty_compaction_support(RemoteCompactionSupport::V2),
++        RemoteCompactionSupport::Unsupported,
++    );
++}
++
+ #[test]
+ fn content_items_to_text_joins_non_empty_segments() {
+     let items = vec![
+@@ -519,6 +528,53 @@ fn local_compaction_keeps_retained_context_adjacent_to_selected_user() {
+     );
+ }
+ 
++#[test]
++fn local_compaction_keeps_retained_pair_with_multimodal_user_metadata() {
++    let developer = retained_developer_message("retained context", "turn-media");
++    let mut user = message_with_turn_id("user", "describe this image", "turn-media");
++    if let ResponseItem::Message {
++        content,
++        internal_chat_message_metadata_passthrough,
++        ..
++    } = &mut user
++    {
++        content.push(ContentItem::InputImage {
++            image: ImageReference::Inline {
++                image_url: "file://image.png".to_string(),
++            },
++            detail: Some(DEFAULT_IMAGE_DETAIL),
++        });
++        *internal_chat_message_metadata_passthrough = Some(
++            InternalChatMessageMetadataPassthrough {
++                turn_id: Some("turn-media".to_string()),
++                content_item_kinds: Some(vec![
++                    ContentItemKind("user.text".to_string()),
++                    ContentItemKind("user.image".to_string()),
++                ]),
++                ..Default::default()
++            },
++        );
++    }
++    let items = vec![
++        ResponseItemEnvelope::new(developer.clone()),
++        ResponseItemEnvelope::new(user),
++    ];
++    let collected = collect_annotated_user_messages(&items);
++    let history = build_compacted_history(Vec::new(), &collected, "SUMMARY");
++
++    assert_eq!(history[0].item, developer);
++    assert_eq!(history[1].item.turn_id(), Some("turn-media"));
++    let ResponseItem::Message {
++        content,
++        internal_chat_message_metadata_passthrough: Some(metadata),
++        ..
++    } = &history[1].item else {
++        panic!("compacted user item missing");
++    };
++    assert_eq!(content, &vec![ContentItem::InputText { text: "describe this image".to_string() }]);
++    assert_eq!(metadata.content_item_kinds, Some(vec![ContentItemKind("user.text".to_string())]));
++}
++
+ #[test]
+ fn local_compaction_keeps_legacy_retained_context_adjacent_to_selected_user() {
+     let items = vec![
+diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
+index a614e5b..d515384 100644
+--- a/codex-rs/core/src/session/turn.rs
++++ b/codex-rs/core/src/session/turn.rs
+@@ -1475,7 +1475,9 @@ async fn run_auto_compact(
+         return Ok(());
+     }
+ 
+-    match turn_context.provider.capabilities().remote_compaction {
++    match crate::compact::chatty_compaction_support(
++        turn_context.provider.capabilities().remote_compaction,
++    ) {
+         RemoteCompactionSupport::V2 => {
+             emit_compact_metric(
+                 &sess.services.session_telemetry,
+diff --git a/codex-rs/core/src/tasks/compact.rs b/codex-rs/core/src/tasks/compact.rs
+index 14913d9..f57bde0 100644
+--- a/codex-rs/core/src/tasks/compact.rs
++++ b/codex-rs/core/src/tasks/compact.rs
+@@ -38,7 +38,9 @@ impl SessionTask for CompactTask {
+             return Ok(None);
+         }
+ 
+-        let result = match ctx.provider.capabilities().remote_compaction {
++        let result = match crate::compact::chatty_compaction_support(
++            ctx.provider.capabilities().remote_compaction,
++        ) {
+             RemoteCompactionSupport::V2 => {
+                 emit_compact_metric(
+                     &session.services.session_telemetry,
+-- 
+2.43.0
+

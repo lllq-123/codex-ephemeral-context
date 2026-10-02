@@ -1,0 +1,26 @@
+{
+  "verification": "Standalone patched codex app-server with loopback Responses mock",
+  "codex_version": "0.159.2",
+  "passed": true,
+  "exit_code": 0,
+  "turns": 3,
+  "responses_requests": 3,
+  "retained_before_user": true,
+  "tail_last": true,
+  "later_turn_drops_old_tail": true,
+  "tail_update_and_omission": true,
+  "retained_persists": true,
+  "retained_user_share_turn_id": true,
+  "rollout_excludes_tails": true,
+  "fake_auth_only": true,
+  "app_server_stopped": true,
+  "testground_cleanup_verified": true,
+  "not_covered": [
+    "retry",
+    "tool_continuation",
+    "rollback",
+    "resume",
+    "compaction",
+    "secure_erasure"
+  ]
+}

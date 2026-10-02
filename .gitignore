@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+.build/
+target/
+dist/
+*.log
+.env
+.env.*
+auth.json
+config.toml
+sessions/
+*.jsonl

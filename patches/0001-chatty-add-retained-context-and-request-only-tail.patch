@@ -1,0 +1,1691 @@
+From 34d84bfde5eb651fc487e5d18d546e85a134f6cd Mon Sep 17 00:00:00 2001
+From: Chatty Build <chatty-build@localhost>
+Date: Sat, 22 Aug 2026 22:41:06 +0800
+Subject: [PATCH 1/3] chatty: add retained context and request-only tail
+
+---
+ .../request_processors/thread_processor.rs    |   8 +-
+ .../src/request_processors/turn_processor.rs  |  51 +++
+ codex-rs/app-server/tests/suite/v2/mod.rs     |   1 +
+ .../suite/v2/request_only_developer_tail.rs   | 412 ++++++++++++++++++
+ codex-rs/core/src/client_common.rs            |   1 +
+ codex-rs/core/src/compact.rs                  | 102 ++++-
+ codex-rs/core/src/compact_tests.rs            | 152 +++++++
+ codex-rs/core/src/context/mod.rs              |  12 +
+ .../src/context/private_developer_context.rs  |  23 +
+ .../context/request_only_developer_tail.rs    |  62 +++
+ .../src/context/retained_developer_context.rs | 197 +++++++++
+ codex-rs/core/src/context_manager/history.rs  |  30 +-
+ .../core/src/context_manager/history_tests.rs |  19 +
+ codex-rs/core/src/hook_runtime.rs             |  16 +
+ codex-rs/core/src/session/input_queue.rs      |   4 +
+ codex-rs/core/src/session/turn.rs             |  14 +-
+ codex-rs/core/src/session/turn_input.rs       |  68 ++-
+ codex-rs/core/src/tasks/review.rs             |   4 +-
+ codex-rs/protocol/src/protocol.rs             |  19 +
+ 19 files changed, 1172 insertions(+), 23 deletions(-)
+ create mode 100644 codex-rs/app-server/tests/suite/v2/request_only_developer_tail.rs
+ create mode 100644 codex-rs/core/src/context/private_developer_context.rs
+ create mode 100644 codex-rs/core/src/context/request_only_developer_tail.rs
+ create mode 100644 codex-rs/core/src/context/retained_developer_context.rs
+
+diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
+index 289cb63..d3dda3f 100644
+--- a/codex-rs/app-server/src/request_processors/thread_processor.rs
++++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
+@@ -1459,10 +1459,10 @@ impl ThreadRequestProcessor {
+                 DynamicToolSpec::Namespace(namespace) => namespace.tools.len(),
+             })
+             .sum();
+-        let history_mode = history_mode.or_else(|| {
+-            (!config.ephemeral && thread_store.supports_paginated_history_lists())
+-                .then_some(ThreadHistoryMode::Paginated)
+-        });
++        // Chatty relies on thread/rollback for user-visible recall. Upstream defaults new
++        // durable threads to paginated history, which rejects rollback, so this private binary
++        // keeps the previous legacy default when the caller does not choose a history mode.
++        let history_mode = Some(history_mode.unwrap_or(ThreadHistoryMode::Legacy));
+         let mut thread_extension_init = ExtensionDataInit::new();
+         if !selected_capability_roots.is_empty() {
+             thread_extension_init.insert(selected_capability_roots);
+diff --git a/codex-rs/app-server/src/request_processors/turn_processor.rs b/codex-rs/app-server/src/request_processors/turn_processor.rs
+index e42e53d..6dc5b28 100644
+--- a/codex-rs/app-server/src/request_processors/turn_processor.rs
++++ b/codex-rs/app-server/src/request_processors/turn_processor.rs
+@@ -12,6 +12,9 @@ use codex_protocol::models::FunctionCallOutputPayload;
+ use codex_protocol::models::ImageReference as CoreImageReference;
+ use codex_protocol::protocol::AdditionalContextEntry as CoreAdditionalContextEntry;
+ use codex_protocol::protocol::AdditionalContextKind as CoreAdditionalContextKind;
++use codex_protocol::protocol::CHATTY_PRIVATE_DEVELOPER_CONTEXT_MAX_BYTES;
++use codex_protocol::protocol::CHATTY_REQUEST_ONLY_DEVELOPER_TAIL_KEY;
++use codex_protocol::protocol::CHATTY_RETAINED_DEVELOPER_CONTEXT_KEY;
+ use codex_protocol::protocol::TurnSettingsUpdate;
+ use codex_protocol::protocol::TurnSettingsUpdateOutcome;
+ use codex_skills::system_cache_root_dir;
+@@ -123,6 +126,35 @@ struct ThreadEnvironmentOverride {
+     runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
+ }
+ 
++fn validate_private_developer_context_entry(
++    additional_context: Option<&HashMap<String, AdditionalContextEntry>>,
++    has_user_input: bool,
++    key: &str,
++) -> Result<(), JSONRPCErrorError> {
++    let Some(entry) = additional_context.and_then(|context| context.get(key)) else {
++        return Ok(());
++    };
++    if !has_user_input {
++        return Err(invalid_request(format!(
++            "`{key}` requires non-empty turn/start input"
++        )));
++    }
++    if entry.kind != AdditionalContextKind::Application {
++        return Err(invalid_request(format!(
++            "`{key}` must use additional context kind `application`"
++        )));
++    }
++    if entry.value.is_empty() {
++        return Err(invalid_request(format!("`{key}` must not be empty")));
++    }
++    if entry.value.len() > CHATTY_PRIVATE_DEVELOPER_CONTEXT_MAX_BYTES {
++        return Err(invalid_request(format!(
++            "`{key}` exceeds the {CHATTY_PRIVATE_DEVELOPER_CONTEXT_MAX_BYTES}-byte limit"
++        )));
++    }
++    Ok(())
++}
++
+ struct ThreadSettingsBuildParams {
+     method: &'static str,
+     disabled_plugin_ids: Option<Vec<String>>,
+@@ -577,6 +609,16 @@ impl TurnRequestProcessor {
+             );
+             return Err(error);
+         }
++        validate_private_developer_context_entry(
++            params.additional_context.as_ref(),
++            !params.input.is_empty(),
++            CHATTY_RETAINED_DEVELOPER_CONTEXT_KEY,
++        )?;
++        validate_private_developer_context_entry(
++            params.additional_context.as_ref(),
++            !params.input.is_empty(),
++            CHATTY_REQUEST_ONLY_DEVELOPER_TAIL_KEY,
++        )?;
+         Self::set_app_server_client_info(
+             thread.as_ref(),
+             app_server_client_name,
+@@ -1039,6 +1081,15 @@ impl TurnRequestProcessor {
+             .await
+             .map_err(|error| config_load_error(&error))?;
+ 
++        if params.additional_context.as_ref().is_some_and(|context| {
++            context.contains_key(CHATTY_RETAINED_DEVELOPER_CONTEXT_KEY)
++                || context.contains_key(CHATTY_REQUEST_ONLY_DEVELOPER_TAIL_KEY)
++        }) {
++            return Err(invalid_request(
++                "private Chatty developer context keys are only supported on turn/start",
++            ));
++        }
++
+         if params.expected_turn_id.is_empty() {
+             return Err(invalid_request("expectedTurnId must not be empty"));
+         }
+diff --git a/codex-rs/app-server/tests/suite/v2/mod.rs b/codex-rs/app-server/tests/suite/v2/mod.rs
+index 51f3e06..e8b6a70 100644
+--- a/codex-rs/app-server/tests/suite/v2/mod.rs
++++ b/codex-rs/app-server/tests/suite/v2/mod.rs
+@@ -105,6 +105,7 @@ mod recommended_plugins;
+ mod remote_control;
+ #[cfg(debug_assertions)]
+ mod remote_thread_store;
++mod request_only_developer_tail;
+ mod request_permissions;
+ mod request_user_input;
+ mod request_validation;
+diff --git a/codex-rs/app-server/tests/suite/v2/request_only_developer_tail.rs b/codex-rs/app-server/tests/suite/v2/request_only_developer_tail.rs
+new file mode 100644
+index 0000000..ef6eada
+--- /dev/null
++++ b/codex-rs/app-server/tests/suite/v2/request_only_developer_tail.rs
+@@ -0,0 +1,412 @@
++use anyhow::Context;
++use anyhow::Result;
++use app_test_support::TestAppServer;
++use app_test_support::create_exec_command_sse_response;
++use app_test_support::create_final_assistant_message_sse_response;
++use app_test_support::to_response;
++use app_test_support::write_mock_responses_config_toml;
++use codex_app_server_protocol::AdditionalContextEntry;
++use codex_app_server_protocol::AdditionalContextKind;
++use codex_app_server_protocol::JSONRPCResponse;
++use codex_app_server_protocol::RequestId;
++use codex_app_server_protocol::ThreadResumeParams;
++use codex_app_server_protocol::ThreadResumeResponse;
++use codex_app_server_protocol::ThreadRollbackParams;
++use codex_app_server_protocol::ThreadRollbackResponse;
++use codex_app_server_protocol::ThreadStartParams;
++use codex_app_server_protocol::ThreadStartResponse;
++use codex_app_server_protocol::TurnStartParams;
++use codex_app_server_protocol::UserInput;
++use codex_features::Feature;
++use codex_protocol::ResponseItemId;
++use codex_protocol::models::ContentItem;
++use codex_protocol::models::ResponseItem;
++use codex_protocol::protocol::CHATTY_REQUEST_ONLY_DEVELOPER_TAIL_KEY;
++use codex_protocol::protocol::CHATTY_RETAINED_DEVELOPER_CONTEXT_KEY;
++use codex_rollout::RolloutItem;
++use codex_rollout::parse_rollout_line;
++use core_test_support::responses;
++use pretty_assertions::assert_eq;
++use serde_json::Value;
++use serde_json::json;
++use std::collections::BTreeMap;
++use std::collections::HashMap;
++use std::path::Path;
++use tempfile::TempDir;
++use tokio::time::timeout;
++use wiremock::ResponseTemplate;
++
++#[cfg(windows)]
++const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
++#[cfg(not(windows))]
++const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
++
++const SEED_USER: &str = "persisted seed user";
++const RETAINED_CONTEXT: &str = "RETAINED_RECALL_CONTEXT";
++const CURRENT_USER: &str = "current request user";
++const DEVELOPER_TAIL: &str = "TURN_ANCHOR CHECKLIST CATNEST";
++const NEXT_USER: &str = "next turn user";
++const LEGACY_USER: &str = "legacy retained user";
++const RESUMED_USER: &str = "resumed after legacy id";
++const LEGACY_UUID_SUFFIX: &str = "018f3b5a-7c11-7def-8123-456789abcdef";
++const LEGACY_RETAINED_ID: &str =
++    "msg_chatty_retained_developer_context_018f3b5a-7c11-7def-8123-456789abcdef";
++const NORMALIZED_RETAINED_ID: &str = "msg_chatty_ctx_018f3b5a-7c11-7def-8123-456789abcdef";
++
++fn exact_message_position(input: &[Value], role: &str, text: &str) -> Option<usize> {
++    input.iter().position(|item| {
++        item.get("role").and_then(Value::as_str) == Some(role)
++            && item
++                .get("content")
++                .and_then(Value::as_array)
++                .is_some_and(|content| {
++                    content.iter().any(|span| {
++                        span.get("type").and_then(Value::as_str) == Some("input_text")
++                            && span.get("text").and_then(Value::as_str) == Some(text)
++                    })
++                })
++    })
++}
++
++fn persisted_message_turn_id(rollout: &str, text: &str) -> Option<String> {
++    rollout
++        .lines()
++        .filter_map(|line| parse_rollout_line(line).ok())
++        .filter_map(|line| match line.item {
++            RolloutItem::ResponseItem(envelope)
++                if matches!(&envelope.item, ResponseItem::Message { content, .. } if content.iter().any(
++                    |span| matches!(span, ContentItem::InputText { text: item_text } if item_text == text)
++                )) => Some(envelope.item),
++            _ => None,
++        })
++        .find_map(|item| item.turn_id().map(str::to_owned))
++}
++
++fn persisted_message_id(rollout: &str, text: &str) -> Option<String> {
++    rollout
++        .lines()
++        .filter_map(|line| parse_rollout_line(line).ok())
++        .find_map(|line| match line.item {
++            RolloutItem::ResponseItem(envelope)
++                if matches!(&envelope.item, ResponseItem::Message { content, .. } if content.iter().any(
++                    |span| matches!(span, ContentItem::InputText { text: item_text } if item_text == text)
++                )) => envelope.item.id().map(ToString::to_string),
++            _ => None,
++        })
++}
++
++fn rewrite_persisted_message_id(path: &Path, text: &str, replacement: &str) -> Result<()> {
++    let rollout = std::fs::read_to_string(path)?;
++    let mut replaced = false;
++    let mut lines = rollout
++        .lines()
++        .map(|line| -> Result<String> {
++            let mut line = parse_rollout_line(line)?;
++            if let RolloutItem::ResponseItem(envelope) = &mut line.item
++                && matches!(&envelope.item, ResponseItem::Message { content, .. } if content.iter().any(
++                    |span| matches!(span, ContentItem::InputText { text: item_text } if item_text == text)
++                ))
++            {
++                envelope
++                    .item
++                    .set_id(Some(ResponseItemId::from_server(replacement.to_string())));
++                replaced = true;
++            }
++            Ok(serde_json::to_string(&line)?)
++        })
++        .collect::<Result<Vec<_>>>()?
++        .join("\n");
++    anyhow::ensure!(replaced, "fixture message should be present");
++    lines.push('\n');
++    std::fs::write(path, lines)?;
++    Ok(())
++}
++
++fn assert_tail_prompt_order(input: &[Value]) {
++    let seed_position = exact_message_position(input, "user", SEED_USER)
++        .expect("persisted seed user should be present");
++    let retained_position = exact_message_position(input, "developer", RETAINED_CONTEXT)
++        .expect("retained developer context should be present");
++    let retained_id = input[retained_position]
++        .get("id")
++        .and_then(Value::as_str)
++        .expect("retained developer context should have an id");
++    assert!(retained_id.len() <= 64);
++    let current_user_position = exact_message_position(input, "user", CURRENT_USER)
++        .expect("current user should be present");
++    let tail_position = exact_message_position(input, "developer", DEVELOPER_TAIL)
++        .expect("request-only developer tail should be present");
++    assert!(seed_position < current_user_position);
++    assert!(seed_position < retained_position);
++    assert!(retained_position < current_user_position);
++    assert!(current_user_position < tail_position);
++    assert_eq!(tail_position, input.len() - 1);
++}
++
++#[tokio::test]
++async fn legacy_retained_id_is_shortened_only_in_model_request() -> Result<()> {
++    assert_eq!(LEGACY_UUID_SUFFIX.len(), 36);
++    assert_eq!(LEGACY_RETAINED_ID.len(), 74);
++    assert_eq!(NORMALIZED_RETAINED_ID.len(), 51);
++
++    let server = responses::start_mock_server().await;
++    let response_mock = responses::mount_response_sequence(
++        &server,
++        vec![
++            responses::sse_response(create_final_assistant_message_sse_response("first done")?),
++            responses::sse_response(create_final_assistant_message_sse_response("resume done")?),
++        ],
++    )
++    .await;
++    let codex_home = TempDir::new()?;
++    write_mock_responses_config_toml(
++        codex_home.path(),
++        &server.uri(),
++        &BTreeMap::new(),
++        /*auto_compact_limit*/ 100_000,
++        /*requires_openai_auth*/ None,
++        "mock_provider",
++        "compact",
++    )?;
++
++    let mut app_server = TestAppServer::builder()
++        .with_codex_home(codex_home.path())
++        .build_initialized()
++        .await?;
++    let ThreadStartResponse { thread, .. } = app_server
++        .start_thread(ThreadStartParams {
++            model: Some("mock-model".to_string()),
++            ..Default::default()
++        })
++        .await?;
++    let rollout_path = thread.path.clone().context("thread rollout path")?;
++    app_server
++        .start_turn_and_wait_for_completion(TurnStartParams {
++            thread_id: thread.id.clone(),
++            input: vec![UserInput::Text {
++                text: LEGACY_USER.to_string(),
++                text_elements: Vec::new(),
++            }],
++            additional_context: Some(HashMap::from([(
++                CHATTY_RETAINED_DEVELOPER_CONTEXT_KEY.to_string(),
++                AdditionalContextEntry {
++                    value: RETAINED_CONTEXT.to_string(),
++                    kind: AdditionalContextKind::Application,
++                },
++            )])),
++            ..Default::default()
++        })
++        .await?;
++    let rollout = std::fs::read_to_string(&rollout_path)?;
++    let generated_id = persisted_message_id(&rollout, RETAINED_CONTEXT)
++        .expect("generated retained id should persist");
++    assert!(generated_id.len() <= 64);
++    timeout(READ_TIMEOUT, app_server.shutdown_gracefully()).await??;
++
++    rewrite_persisted_message_id(&rollout_path, RETAINED_CONTEXT, LEGACY_RETAINED_ID)?;
++    assert!(std::fs::read_to_string(&rollout_path)?.contains(LEGACY_RETAINED_ID));
++
++    let mut resumed = TestAppServer::builder()
++        .with_codex_home(codex_home.path())
++        .build_initialized()
++        .await?;
++    let resume_id = resumed
++        .send_thread_resume_request(ThreadResumeParams {
++            thread_id: thread.id.clone(),
++            path: Some(rollout_path.clone()),
++            ..Default::default()
++        })
++        .await?;
++    let _: ThreadResumeResponse = timeout(READ_TIMEOUT, resumed.read_response(resume_id)).await??;
++    resumed
++        .start_turn_and_wait_for_completion(TurnStartParams {
++            thread_id: thread.id,
++            input: vec![UserInput::Text {
++                text: RESUMED_USER.to_string(),
++                text_elements: Vec::new(),
++            }],
++            ..Default::default()
++        })
++        .await?;
++
++    let requests = response_mock.requests();
++    assert_eq!(requests.len(), 2);
++    let resumed_input = requests[1].input();
++    let retained_position = exact_message_position(&resumed_input, "developer", RETAINED_CONTEXT)
++        .expect("legacy retained developer context should be sent");
++    let user_position = exact_message_position(&resumed_input, "user", LEGACY_USER)
++        .expect("legacy retained user should be sent");
++    assert_eq!(retained_position + 1, user_position);
++    assert!(exact_message_position(&resumed_input, "user", RESUMED_USER).is_some());
++    assert_eq!(
++        resumed_input[retained_position]
++            .get("id")
++            .and_then(Value::as_str),
++        Some(NORMALIZED_RETAINED_ID)
++    );
++    assert!(std::fs::read_to_string(&rollout_path)?.contains(LEGACY_RETAINED_ID));
++
++    Ok(())
++}
++
++#[tokio::test]
++async fn request_only_developer_tail_is_ephemeral_ordered_and_retry_stable() -> Result<()> {
++    let server = responses::start_mock_server().await;
++    let response_mock = responses::mount_response_sequence(
++        &server,
++        vec![
++            responses::sse_response(create_final_assistant_message_sse_response("seed done")?),
++            ResponseTemplate::new(500).set_body_json(json!({
++                "error": {
++                    "type": "server_error",
++                    "message": "synthetic retryable error"
++                }
++            })),
++            responses::sse_response(create_exec_command_sse_response("tail-exec")?),
++            responses::sse_response(create_final_assistant_message_sse_response("tail done")?),
++            responses::sse_response(create_final_assistant_message_sse_response("next done")?),
++        ],
++    )
++    .await;
++
++    let codex_home = TempDir::new()?;
++    write_mock_responses_config_toml(
++        codex_home.path(),
++        &server.uri(),
++        &BTreeMap::from([(Feature::UnifiedExec, true)]),
++        /*auto_compact_limit*/ 100_000,
++        /*requires_openai_auth*/ None,
++        "mock_provider",
++        "compact",
++    )?;
++    let config_path = codex_home.path().join("config.toml");
++    let config = std::fs::read_to_string(&config_path)?
++        .replace("stream_max_retries = 0", "stream_max_retries = 1");
++    std::fs::write(config_path, config)?;
++
++    let mut app_server = TestAppServer::builder()
++        .with_codex_home(codex_home.path())
++        .build()
++        .await?;
++    timeout(READ_TIMEOUT, app_server.initialize()).await??;
++
++    let thread_start_id = app_server
++        .send_thread_start_request_with_auto_env(ThreadStartParams {
++            model: Some("mock-model".to_string()),
++            ..Default::default()
++        })
++        .await?;
++    let thread_start_response: JSONRPCResponse = timeout(
++        READ_TIMEOUT,
++        app_server.read_stream_until_response_message(RequestId::Integer(thread_start_id)),
++    )
++    .await??;
++    let ThreadStartResponse { thread, .. } =
++        to_response::<ThreadStartResponse>(thread_start_response)?;
++    let rollout_path = thread
++        .path
++        .clone()
++        .context("thread path should be present")?;
++
++    app_server
++        .start_turn_and_wait_for_completion(TurnStartParams {
++            thread_id: thread.id.clone(),
++            input: vec![UserInput::Text {
++                text: SEED_USER.to_string(),
++                text_elements: Vec::new(),
++            }],
++            ..Default::default()
++        })
++        .await?;
++
++    app_server
++        .start_turn_and_wait_for_completion(TurnStartParams {
++            thread_id: thread.id.clone(),
++            input: vec![UserInput::Text {
++                text: CURRENT_USER.to_string(),
++                text_elements: Vec::new(),
++            }],
++            additional_context: Some(HashMap::from([
++                (
++                    CHATTY_RETAINED_DEVELOPER_CONTEXT_KEY.to_string(),
++                    AdditionalContextEntry {
++                        value: RETAINED_CONTEXT.to_string(),
++                        kind: AdditionalContextKind::Application,
++                    },
++                ),
++                (
++                    CHATTY_REQUEST_ONLY_DEVELOPER_TAIL_KEY.to_string(),
++                    AdditionalContextEntry {
++                        value: DEVELOPER_TAIL.to_string(),
++                        kind: AdditionalContextKind::Application,
++                    },
++                ),
++            ])),
++            ..Default::default()
++        })
++        .await?;
++
++    let durable_rollout = std::fs::read_to_string(&rollout_path)?;
++    assert!(durable_rollout.contains(RETAINED_CONTEXT));
++    assert!(durable_rollout.contains(CURRENT_USER));
++    assert!(!durable_rollout.contains(DEVELOPER_TAIL));
++    let retained_turn_id = persisted_message_turn_id(&durable_rollout, RETAINED_CONTEXT)
++        .expect("retained context should carry a turn id");
++    let user_turn_id = persisted_message_turn_id(&durable_rollout, CURRENT_USER)
++        .expect("current user should carry a turn id");
++    assert_eq!(retained_turn_id, user_turn_id);
++
++    let rollback_id = app_server
++        .send_thread_rollback_request(ThreadRollbackParams {
++            thread_id: thread.id.clone(),
++            num_turns: 1,
++        })
++        .await?;
++    let rollback_response: JSONRPCResponse = timeout(
++        READ_TIMEOUT,
++        app_server.read_stream_until_response_message(RequestId::Integer(rollback_id)),
++    )
++    .await??;
++    let ThreadRollbackResponse {
++        thread: rolled_back_thread,
++    } = to_response::<ThreadRollbackResponse>(rollback_response)?;
++    assert_eq!(rolled_back_thread.turns.len(), 1);
++
++    app_server
++        .start_turn_and_wait_for_completion(TurnStartParams {
++            thread_id: thread.id,
++            input: vec![UserInput::Text {
++                text: NEXT_USER.to_string(),
++                text_elements: Vec::new(),
++            }],
++            ..Default::default()
++        })
++        .await?;
++
++    let requests = response_mock.requests();
++    assert_eq!(requests.len(), 5);
++    assert_tail_prompt_order(&requests[1].input());
++    assert_tail_prompt_order(&requests[2].input());
++    assert_tail_prompt_order(&requests[3].input());
++
++    let next_turn_input = requests[4].input();
++    assert_eq!(
++        exact_message_position(&next_turn_input, "developer", DEVELOPER_TAIL),
++        None
++    );
++    assert_eq!(
++        exact_message_position(&next_turn_input, "developer", RETAINED_CONTEXT),
++        None
++    );
++    assert_eq!(
++        exact_message_position(&next_turn_input, "user", CURRENT_USER),
++        None
++    );
++    assert!(exact_message_position(&next_turn_input, "user", NEXT_USER).is_some());
++
++    let rollout = std::fs::read_to_string(rollout_path)?;
++    assert!(!rollout.contains(DEVELOPER_TAIL));
++    assert!(rollout.contains(NEXT_USER));
++
++    Ok(())
++}
+diff --git a/codex-rs/core/src/client_common.rs b/codex-rs/core/src/client_common.rs
+index 4e76ac5..3f62e1c 100644
+--- a/codex-rs/core/src/client_common.rs
++++ b/codex-rs/core/src/client_common.rs
+@@ -62,6 +62,7 @@ impl Prompt {
+         model_info: &ModelInfo,
+     ) -> Vec<ResponseItem> {
+         let mut input = self.input.clone();
++        crate::context::normalize_legacy_chatty_retained_developer_context_ids(&mut input);
+         normalize_image_details(&mut input, model_info);
+         input
+     }
+diff --git a/codex-rs/core/src/compact.rs b/codex-rs/core/src/compact.rs
+index a937b39..fb8e0e2 100644
+--- a/codex-rs/core/src/compact.rs
++++ b/codex-rs/core/src/compact.rs
+@@ -6,6 +6,7 @@ use crate::client::ModelClientSession;
+ use crate::client_common::ResponseEvent;
+ use crate::context::CompactionSummary;
+ use crate::context::ContextualUserFragment;
++use crate::context::is_chatty_retained_developer_context_item_id;
+ use crate::context::world_state::WorldState;
+ use crate::hook_runtime::PostCompactHookOutcome;
+ use crate::hook_runtime::PreCompactHookOutcome;
+@@ -529,11 +530,18 @@ pub fn content_items_to_text(content: &[ContentItem]) -> Option<String> {
+     }
+ }
+ 
++#[derive(Clone, Debug, PartialEq)]
++struct CompactedRetainedDeveloperContext<'a> {
++    original: &'a ResponseItem,
++    harness_metadata: Option<&'a CodexHarnessMetadata>,
++}
++
+ #[derive(Clone, Debug, PartialEq)]
+ pub(crate) struct CompactedUserMessage<'a> {
+     // Flattened text is only for the existing budget and truncation policy.
+     // Whole text messages retain their exact content parts and annotations.
+     // Borrow from the history snapshot until selected output is materialized.
++    retained_developer_context: Option<CompactedRetainedDeveloperContext<'a>>,
+     message: String,
+     original: &'a ResponseItem,
+     harness_metadata: Option<&'a CodexHarnessMetadata>,
+@@ -543,7 +551,15 @@ pub(crate) struct CompactedUserMessage<'a> {
+ pub(crate) fn collect_user_messages(items: &[ResponseItem]) -> Vec<CompactedUserMessage<'_>> {
+     items
+         .iter()
+-        .filter_map(|item| compacted_user_message(item, /*harness_metadata*/ None))
++        .enumerate()
++        .filter_map(|(index, item)| {
++            compacted_user_message(
++                item,
++                /*harness_metadata*/ None,
++                index.checked_sub(1).and_then(|index| items.get(index)),
++                /*retained_harness_metadata*/ None,
++            )
++        })
+         .collect()
+ }
+ 
+@@ -552,13 +568,24 @@ pub(crate) fn collect_annotated_user_messages(
+ ) -> Vec<CompactedUserMessage<'_>> {
+     items
+         .iter()
+-        .filter_map(|envelope| compacted_user_message(&envelope.item, envelope.metadata.as_ref()))
++        .enumerate()
++        .filter_map(|(index, envelope)| {
++            let previous = index.checked_sub(1).and_then(|index| items.get(index));
++            compacted_user_message(
++                &envelope.item,
++                envelope.metadata.as_ref(),
++                previous.map(|envelope| &envelope.item),
++                previous.and_then(|envelope| envelope.metadata.as_ref()),
++            )
++        })
+         .collect()
+ }
+ 
+ fn compacted_user_message<'a>(
+     item: &'a ResponseItem,
+     harness_metadata: Option<&'a CodexHarnessMetadata>,
++    previous: Option<&'a ResponseItem>,
++    retained_harness_metadata: Option<&'a CodexHarnessMetadata>,
+ ) -> Option<CompactedUserMessage<'a>> {
+     let Some(TurnItem::UserMessage(user)) = crate::event_mapping::parse_turn_item(item) else {
+         return None;
+@@ -568,12 +595,47 @@ fn compacted_user_message<'a>(
+         return None;
+     }
+     Some(CompactedUserMessage {
++        retained_developer_context: previous.and_then(|developer| {
++            compacted_retained_developer_context(developer, item, retained_harness_metadata)
++        }),
+         message,
+         original: item,
+         harness_metadata,
+     })
+ }
+ 
++fn compacted_retained_developer_context<'a>(
++    developer: &'a ResponseItem,
++    user: &ResponseItem,
++    harness_metadata: Option<&'a CodexHarnessMetadata>,
++) -> Option<CompactedRetainedDeveloperContext<'a>> {
++    let user_turn_id = user.turn_id()?;
++    let ResponseItem::Message {
++        id,
++        role,
++        content,
++        phase: None,
++        ..
++    } = developer
++    else {
++        return None;
++    };
++    let [ContentItem::InputText { text }] = content.as_slice() else {
++        return None;
++    };
++    if role != "developer"
++        || text.is_empty()
++        || developer.turn_id() != Some(user_turn_id)
++        || !id
++            .as_ref()
++            .is_some_and(is_chatty_retained_developer_context_item_id)
++    {
++        return None;
++    }
++
++    Some(CompactedRetainedDeveloperContext { original: developer, harness_metadata })
++}
++
+ pub(crate) fn is_summary_message(message: &str) -> bool {
+     message.starts_with(format!("{SUMMARY_PREFIX}\n").as_str())
+ }
+@@ -614,7 +676,18 @@ pub(crate) fn insert_initial_context_before_last_real_user_or_summary(
+         // user-message-like item (fallback summary insertion point).
+         last_user_or_summary_index.get_or_insert(i);
+         if !is_summary_message(&user.message()) {
+-            last_real_user_index = Some(i);
++            last_real_user_index = Some(
++                i.checked_sub(1)
++                    .filter(|previous| {
++                        compacted_retained_developer_context(
++                            &compacted_history[*previous].item,
++                            &item.item,
++                            compacted_history[*previous].metadata.as_ref(),
++                        )
++                        .is_some()
++                    })
++                    .unwrap_or(i),
++            );
+             break;
+         }
+     }
+@@ -672,7 +745,20 @@ fn build_compacted_history_with_limit(
+             if remaining == 0 {
+                 break;
+             }
+-            let tokens = approx_token_count(&message.message);
++            let retained_tokens = message
++                .retained_developer_context
++                .as_ref()
++                .and_then(|context| match context.original {
++                    ResponseItem::Message { content, .. } => content_items_to_text(content),
++                    _ => None,
++                })
++                .map(|text| approx_token_count(&text))
++                .unwrap_or_default();
++            let user_budget = remaining.saturating_sub(retained_tokens);
++            if user_budget == 0 {
++                break;
++            }
++            let tokens = retained_tokens.saturating_add(approx_token_count(&message.message));
+             let ResponseItem::Message {
+                 id,
+                 content,
+@@ -699,7 +785,7 @@ fn build_compacted_history_with_limit(
+                     *kinds = vec![ContentItemKind("user.text".to_owned())];
+                 }
+                 vec![ContentItem::InputText {
+-                    text: truncate_text(&message.message, TruncationPolicy::Tokens(remaining)),
++                    text: truncate_text(&message.message, TruncationPolicy::Tokens(user_budget)),
+                 }]
+             };
+             if tokens > remaining
+@@ -717,6 +803,12 @@ fn build_compacted_history_with_limit(
+                 },
+                 metadata: harness_metadata,
+             });
++            if let Some(context) = &message.retained_developer_context {
++                selected_messages.push(ResponseItemEnvelope {
++                    item: context.original.clone(),
++                    metadata: context.harness_metadata.cloned(),
++                });
++            }
+             if tokens > remaining {
+                 break;
+             }
+diff --git a/codex-rs/core/src/compact_tests.rs b/codex-rs/core/src/compact_tests.rs
+index 217d6b6..50b0904 100644
+--- a/codex-rs/core/src/compact_tests.rs
++++ b/codex-rs/core/src/compact_tests.rs
+@@ -5,6 +5,8 @@ use crate::tools::context::ToolPayload;
+ use crate::tools::router::ToolCall;
+ use codex_code_mode::CellId;
+ use codex_features::Feature;
++use crate::context::CHATTY_RETAINED_DEVELOPER_CONTEXT_ITEM_ID_PREFIX;
++use crate::context::CHATTY_RETAINED_DEVELOPER_CONTEXT_LEGACY_ITEM_ID_PREFIX;
+ use codex_history::CodexHarnessMetadata;
+ use codex_history::ResponseItemEnvelope;
+ use codex_login::CodexAuth;
+@@ -224,12 +226,50 @@ fn user_message(text: &str) -> ResponseItem {
+ 
+ fn compacted_user_message<'a>(text: &str, original: &'a ResponseItem) -> CompactedUserMessage<'a> {
+     CompactedUserMessage {
++        retained_developer_context: None,
+         message: text.to_string(),
+         original,
+         harness_metadata: None,
+     }
+ }
+ 
++fn message_with_turn_id(role: &str, text: &str, turn_id: &str) -> ResponseItem {
++    let mut item = ResponseItem::Message {
++        id: None,
++        role: role.to_string(),
++        content: vec![ContentItem::InputText {
++            text: text.to_string(),
++        }],
++        phase: None,
++        internal_chat_message_metadata_passthrough: None,
++    };
++    item.set_turn_id_if_missing(turn_id);
++    item
++}
++
++fn retained_developer_message(text: &str, turn_id: &str) -> ResponseItem {
++    let mut item = message_with_turn_id("developer", text, turn_id);
++    item.set_id(Some(ResponseItemId::from_server(format!(
++        "{CHATTY_RETAINED_DEVELOPER_CONTEXT_ITEM_ID_PREFIX}{turn_id}"
++    ))));
++    item
++}
++
++fn legacy_retained_developer_message(text: &str, turn_id: &str) -> ResponseItem {
++    let mut item = message_with_turn_id("developer", text, turn_id);
++    item.set_id(Some(ResponseItemId::from_server(format!(
++        "{CHATTY_RETAINED_DEVELOPER_CONTEXT_LEGACY_ITEM_ID_PREFIX}018f3b5a-7c11-7def-8123-456789abcdef"
++    ))));
++    item
++}
++
++fn message_text(item: &ResponseItem) -> Option<String> {
++    let ResponseItem::Message { content, .. } = item else {
++        return None;
++    };
++    content_items_to_text(content)
++}
++
+ #[test]
+ fn content_items_to_text_joins_non_empty_segments() {
+     let items = vec![
+@@ -424,6 +464,118 @@ fn collect_user_messages_filters_legacy_warnings() {
+     );
+ }
+ 
++#[test]
++fn local_compaction_keeps_retained_context_adjacent_to_selected_user() {
++    let items = vec![
++        retained_developer_message("retained context", "turn-1"),
++        message_with_turn_id("user", "selected user", "turn-1"),
++    ];
++
++    let collected = collect_user_messages(&items);
++    let summary_text = format!("{SUMMARY_PREFIX}\nsummary");
++    let history = build_compacted_history(Vec::new(), &collected, &summary_text);
++    let history = insert_initial_context_before_last_real_user_or_summary(
++        history,
++        vec![ResponseItem::Message {
++            id: None,
++            role: "developer".to_string(),
++            content: vec![ContentItem::InputText {
++                text: "canonical initial context".to_string(),
++            }],
++            phase: None,
++            internal_chat_message_metadata_passthrough: None,
++        }],
++    );
++
++    assert_eq!(
++        history.iter().filter_map(message_text).collect::<Vec<_>>(),
++        vec![
++            "canonical initial context".to_string(),
++            "retained context".to_string(),
++            "selected user".to_string(),
++            summary_text,
++        ]
++    );
++    assert_eq!(history[1].turn_id(), Some("turn-1"));
++    assert_eq!(history[2].turn_id(), Some("turn-1"));
++    assert!(
++        history[1]
++            .id()
++            .is_some_and(|id| id.starts_with(CHATTY_RETAINED_DEVELOPER_CONTEXT_ITEM_ID_PREFIX))
++    );
++}
++
++#[test]
++fn local_compaction_keeps_legacy_retained_context_adjacent_to_selected_user() {
++    let items = vec![
++        legacy_retained_developer_message("legacy retained context", "turn-legacy"),
++        message_with_turn_id("user", "legacy selected user", "turn-legacy"),
++    ];
++
++    let collected = collect_user_messages(&items);
++    let history = build_compacted_history(Vec::new(), &collected, "SUMMARY");
++
++    assert_eq!(
++        history.iter().filter_map(message_text).collect::<Vec<_>>(),
++        vec!["legacy retained context", "legacy selected user", "SUMMARY"]
++    );
++    assert_eq!(history[0].turn_id(), Some("turn-legacy"));
++    assert_eq!(history[1].turn_id(), Some("turn-legacy"));
++}
++
++#[test]
++fn local_compaction_drops_retained_context_when_user_is_outside_budget() {
++    let items = vec![
++        retained_developer_message("old retained context", "turn-old"),
++        message_with_turn_id("user", "old user", "turn-old"),
++    ];
++    let collected = collect_user_messages(&items);
++
++    let history = super::build_compacted_history_with_limit(
++        Vec::new(),
++        &collected,
++        "SUMMARY",
++        approx_token_count("old user"),
++    );
++
++    assert_eq!(
++        history.iter().filter_map(message_text).collect::<Vec<_>>(),
++        vec!["SUMMARY"]
++    );
++}
++
++#[test]
++fn local_compaction_does_not_copy_unrelated_developer_prefix() {
++    let items = vec![
++        message_with_turn_id("developer", "ordinary same-turn developer", "user-turn"),
++        message_with_turn_id("user", "real user", "user-turn"),
++    ];
++
++    let collected = collect_user_messages(&items);
++    let history = build_compacted_history(Vec::new(), &collected, "SUMMARY");
++
++    assert_eq!(
++        history.iter().filter_map(message_text).collect::<Vec<_>>(),
++        vec!["real user", "SUMMARY"]
++    );
++}
++
++#[test]
++fn local_compaction_never_copies_unpaired_request_only_tail() {
++    let items = vec![
++        retained_developer_message("retained context", "turn-1"),
++        message_with_turn_id("user", "real user", "turn-1"),
++        message_with_turn_id("developer", "REQUEST_ONLY_TAIL", "turn-1"),
++    ];
++
++    let collected = collect_user_messages(&items);
++    let history = build_compacted_history(Vec::new(), &collected, "SUMMARY");
++    let texts = history.iter().filter_map(message_text).collect::<Vec<_>>();
++
++    assert_eq!(texts, vec!["retained context", "real user", "SUMMARY"]);
++    assert!(!texts.iter().any(|text| text == "REQUEST_ONLY_TAIL"));
++}
++
+ #[test]
+ fn build_token_limited_compacted_history_truncates_overlong_user_messages() {
+     // Use a small truncation limit so the test remains fast while still validating
+diff --git a/codex-rs/core/src/context/mod.rs b/codex-rs/core/src/context/mod.rs
+index 19af10d..419b56c 100644
+--- a/codex-rs/core/src/context/mod.rs
++++ b/codex-rs/core/src/context/mod.rs
+@@ -39,11 +39,14 @@ mod multi_agent_usage_hint;
+ mod network_rule_saved;
+ mod node_repl_review_evidence;
+ mod plugin_instructions;
++mod private_developer_context;
+ mod realtime_delegation;
+ mod realtime_end_instructions;
+ mod realtime_start_instructions;
+ mod realtime_start_with_instructions;
+ mod recommended_plugins_instructions;
++mod request_only_developer_tail;
++mod retained_developer_context;
+ mod rollout_budget;
+ mod subagent_notification;
+ mod token_budget_context;
+@@ -111,12 +114,21 @@ pub use node_repl_review_evidence::NodeReplReviewEvidence;
+ pub(crate) use node_repl_review_evidence::NodeReplReviewEvidenceMode;
+ pub(crate) use node_repl_review_evidence::node_repl_review_evidence_mode;
+ pub(crate) use plugin_instructions::PluginInstructions;
++pub(crate) use private_developer_context::PrivateDeveloperContext;
+ pub(crate) use realtime_delegation::RealtimeDelegation;
+ pub(crate) use realtime_delegation::RealtimeDelegationSource;
+ pub(crate) use realtime_end_instructions::RealtimeEndInstructions;
+ pub(crate) use realtime_start_instructions::RealtimeStartInstructions;
+ pub(crate) use realtime_start_with_instructions::RealtimeStartWithInstructions;
+ pub(crate) use recommended_plugins_instructions::RecommendedPluginsInstructions;
++pub(crate) use request_only_developer_tail::RequestOnlyDeveloperTail;
++#[cfg(test)]
++pub(crate) use retained_developer_context::CHATTY_RETAINED_DEVELOPER_CONTEXT_ITEM_ID_PREFIX;
++#[cfg(test)]
++pub(crate) use retained_developer_context::CHATTY_RETAINED_DEVELOPER_CONTEXT_LEGACY_ITEM_ID_PREFIX;
++pub(crate) use retained_developer_context::RetainedDeveloperContext;
++pub(crate) use retained_developer_context::is_chatty_retained_developer_context_item_id;
++pub(crate) use retained_developer_context::normalize_legacy_chatty_retained_developer_context_ids;
+ pub(crate) use rollout_budget::RolloutBudgetContext;
+ pub(crate) use subagent_notification::SubagentNotification;
+ pub(crate) use token_budget_context::AutoCompactFallbackPrompt;
+diff --git a/codex-rs/core/src/context/private_developer_context.rs b/codex-rs/core/src/context/private_developer_context.rs
+new file mode 100644
+index 0000000..baa5f68
+--- /dev/null
++++ b/codex-rs/core/src/context/private_developer_context.rs
+@@ -0,0 +1,23 @@
++use super::RequestOnlyDeveloperTail;
++use super::RetainedDeveloperContext;
++use codex_protocol::protocol::AdditionalContextEntry;
++use std::collections::BTreeMap;
++
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub(crate) struct PrivateDeveloperContext {
++    pub(crate) retained: Option<RetainedDeveloperContext>,
++    pub(crate) request_only_tail: Option<RequestOnlyDeveloperTail>,
++}
++
++impl PrivateDeveloperContext {
++    pub(crate) fn take_from_additional_context(
++        additional_context: &mut BTreeMap<String, AdditionalContextEntry>,
++    ) -> Result<Self, String> {
++        Ok(Self {
++            retained: RetainedDeveloperContext::take_from_additional_context(additional_context)?,
++            request_only_tail: RequestOnlyDeveloperTail::take_from_additional_context(
++                additional_context,
++            )?,
++        })
++    }
++}
+diff --git a/codex-rs/core/src/context/request_only_developer_tail.rs b/codex-rs/core/src/context/request_only_developer_tail.rs
+new file mode 100644
+index 0000000..a884706
+--- /dev/null
++++ b/codex-rs/core/src/context/request_only_developer_tail.rs
+@@ -0,0 +1,62 @@
++use super::ContextualUserFragment;
++use codex_protocol::models::ContentItemKind;
++use codex_protocol::protocol::AdditionalContextEntry;
++use codex_protocol::protocol::AdditionalContextKind;
++use codex_protocol::protocol::CHATTY_PRIVATE_DEVELOPER_CONTEXT_MAX_BYTES;
++use codex_protocol::protocol::CHATTY_REQUEST_ONLY_DEVELOPER_TAIL_KEY;
++use serde::Deserialize;
++use serde::Serialize;
++use std::collections::BTreeMap;
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub(crate) struct RequestOnlyDeveloperTail {
++    text: String,
++}
++
++impl RequestOnlyDeveloperTail {
++    pub(crate) fn take_from_additional_context(
++        additional_context: &mut BTreeMap<String, AdditionalContextEntry>,
++    ) -> Result<Option<Self>, String> {
++        let Some(entry) = additional_context.remove(CHATTY_REQUEST_ONLY_DEVELOPER_TAIL_KEY) else {
++            return Ok(None);
++        };
++        if entry.kind != AdditionalContextKind::Application {
++            return Err(format!(
++                "`{CHATTY_REQUEST_ONLY_DEVELOPER_TAIL_KEY}` must use additional context kind `application`"
++            ));
++        }
++        if entry.value.is_empty() {
++            return Err(format!(
++                "`{CHATTY_REQUEST_ONLY_DEVELOPER_TAIL_KEY}` must not be empty"
++            ));
++        }
++        if entry.value.len() > CHATTY_PRIVATE_DEVELOPER_CONTEXT_MAX_BYTES {
++            return Err(format!(
++                "`{CHATTY_REQUEST_ONLY_DEVELOPER_TAIL_KEY}` exceeds the {CHATTY_PRIVATE_DEVELOPER_CONTEXT_MAX_BYTES}-byte limit"
++            ));
++        }
++        Ok(Some(Self { text: entry.value }))
++    }
++}
++
++impl ContextualUserFragment for RequestOnlyDeveloperTail {
++    fn content_kind(&self) -> ContentItemKind {
++        ContentItemKind("chatty.request_only_developer_tail".to_string())
++    }
++
++    fn role(&self) -> &'static str {
++        "developer"
++    }
++
++    fn markers(&self) -> (&'static str, &'static str) {
++        Self::type_markers()
++    }
++
++    fn type_markers() -> (&'static str, &'static str) {
++        ("", "")
++    }
++
++    fn body(&self) -> String {
++        self.text.clone()
++    }
++}
+diff --git a/codex-rs/core/src/context/retained_developer_context.rs b/codex-rs/core/src/context/retained_developer_context.rs
+new file mode 100644
+index 0000000..b253b8a
+--- /dev/null
++++ b/codex-rs/core/src/context/retained_developer_context.rs
+@@ -0,0 +1,197 @@
++use super::ContextualUserFragment;
++use codex_protocol::ResponseItemId;
++use codex_protocol::models::ContentItem;
++use codex_protocol::models::ContentItemKind;
++use codex_protocol::models::ResponseItem;
++use codex_protocol::protocol::AdditionalContextEntry;
++use codex_protocol::protocol::AdditionalContextKind;
++use codex_protocol::protocol::CHATTY_PRIVATE_DEVELOPER_CONTEXT_MAX_BYTES;
++use codex_protocol::protocol::CHATTY_RETAINED_DEVELOPER_CONTEXT_KEY;
++use serde::Deserialize;
++use serde::Serialize;
++use std::collections::BTreeMap;
++
++pub(crate) const CHATTY_RETAINED_DEVELOPER_CONTEXT_ITEM_ID_PREFIX: &str = "msg_chatty_ctx_";
++pub(crate) const CHATTY_RETAINED_DEVELOPER_CONTEXT_LEGACY_ITEM_ID_PREFIX: &str =
++    "msg_chatty_retained_developer_context_";
++const CHATTY_RETAINED_DEVELOPER_CONTEXT_ITEM_ID_BASE: &str = "msg_chatty_ctx";
++const OPENAI_RESPONSE_ITEM_ID_MAX_BYTES: usize = 64;
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub(crate) struct RetainedDeveloperContext {
++    text: String,
++}
++
++impl RetainedDeveloperContext {
++    pub(crate) fn take_from_additional_context(
++        additional_context: &mut BTreeMap<String, AdditionalContextEntry>,
++    ) -> Result<Option<Self>, String> {
++        let Some(entry) = additional_context.remove(CHATTY_RETAINED_DEVELOPER_CONTEXT_KEY) else {
++            return Ok(None);
++        };
++        if entry.kind != AdditionalContextKind::Application {
++            return Err(format!(
++                "`{CHATTY_RETAINED_DEVELOPER_CONTEXT_KEY}` must use additional context kind `application`"
++            ));
++        }
++        if entry.value.is_empty() {
++            return Err(format!(
++                "`{CHATTY_RETAINED_DEVELOPER_CONTEXT_KEY}` must not be empty"
++            ));
++        }
++        if entry.value.len() > CHATTY_PRIVATE_DEVELOPER_CONTEXT_MAX_BYTES {
++            return Err(format!(
++                "`{CHATTY_RETAINED_DEVELOPER_CONTEXT_KEY}` exceeds the {CHATTY_PRIVATE_DEVELOPER_CONTEXT_MAX_BYTES}-byte limit"
++            ));
++        }
++        Ok(Some(Self { text: entry.value }))
++    }
++
++    pub(crate) fn into_response_item(self) -> codex_protocol::models::ResponseItem {
++        let mut item = ContextualUserFragment::into(self);
++        let id = ResponseItemId::new(CHATTY_RETAINED_DEVELOPER_CONTEXT_ITEM_ID_BASE);
++        debug_assert!(id.len() <= OPENAI_RESPONSE_ITEM_ID_MAX_BYTES);
++        item.set_id(Some(id));
++        item
++    }
++}
++
++pub(crate) fn is_chatty_retained_developer_context_item_id(id: &ResponseItemId) -> bool {
++    id.starts_with(CHATTY_RETAINED_DEVELOPER_CONTEXT_ITEM_ID_PREFIX)
++        || id.starts_with(CHATTY_RETAINED_DEVELOPER_CONTEXT_LEGACY_ITEM_ID_PREFIX)
++}
++
++/// Shortens legacy Chatty retained-context IDs only in the model-bound request clone.
++///
++/// Requiring the exact legacy prefix, a UUID suffix, developer/user adjacency, and a shared
++/// non-empty turn ID prevents unrelated external item IDs from being rewritten.
++pub(crate) fn normalize_legacy_chatty_retained_developer_context_ids(items: &mut [ResponseItem]) {
++    for index in 0..items.len().saturating_sub(1) {
++        let replacement = normalized_legacy_id(&items[index], &items[index + 1]);
++        if let Some(replacement) = replacement {
++            items[index].set_id(Some(replacement));
++        }
++    }
++}
++
++fn normalized_legacy_id(developer: &ResponseItem, user: &ResponseItem) -> Option<ResponseItemId> {
++    let ResponseItem::Message {
++        id: Some(id),
++        role,
++        content,
++        phase: None,
++        ..
++    } = developer
++    else {
++        return None;
++    };
++    let [ContentItem::InputText { text }] = content.as_slice() else {
++        return None;
++    };
++    let ResponseItem::Message {
++        role: user_role, ..
++    } = user
++    else {
++        return None;
++    };
++    let turn_id = developer.turn_id()?;
++    if role != "developer"
++        || user_role != "user"
++        || text.is_empty()
++        || user.turn_id() != Some(turn_id)
++        || id.len() <= OPENAI_RESPONSE_ITEM_ID_MAX_BYTES
++    {
++        return None;
++    }
++    let suffix = id.strip_prefix(CHATTY_RETAINED_DEVELOPER_CONTEXT_LEGACY_ITEM_ID_PREFIX)?;
++    uuid::Uuid::parse_str(suffix).ok()?;
++    let replacement = ResponseItemId::from_server(format!(
++        "{CHATTY_RETAINED_DEVELOPER_CONTEXT_ITEM_ID_PREFIX}{suffix}"
++    ));
++    (replacement.len() <= OPENAI_RESPONSE_ITEM_ID_MAX_BYTES).then_some(replacement)
++}
++
++impl ContextualUserFragment for RetainedDeveloperContext {
++    fn content_kind(&self) -> ContentItemKind {
++        ContentItemKind("chatty.retained_developer_context".to_string())
++    }
++
++    fn role(&self) -> &'static str {
++        "developer"
++    }
++
++    fn markers(&self) -> (&'static str, &'static str) {
++        Self::type_markers()
++    }
++
++    fn type_markers() -> (&'static str, &'static str) {
++        ("", "")
++    }
++
++    fn body(&self) -> String {
++        self.text.clone()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const TURN_ID: &str = "turn-1";
++    const UUID_SUFFIX: &str = "018f3b5a-7c11-7def-8123-456789abcdef";
++
++    fn message(role: &str, text: &str, id: Option<&str>) -> ResponseItem {
++        let mut item = ResponseItem::Message {
++            id: id.map(|id| ResponseItemId::from_server(id.to_string())),
++            role: role.to_string(),
++            content: vec![ContentItem::InputText {
++                text: text.to_string(),
++            }],
++            phase: None,
++            internal_chat_message_metadata_passthrough: None,
++        };
++        item.set_turn_id_if_missing(TURN_ID);
++        item
++    }
++
++    #[test]
++    fn generated_retained_id_fits_astra_maximum() {
++        let item = RetainedDeveloperContext {
++            text: "retained".to_string(),
++        }
++        .into_response_item();
++        let id = item.id().expect("retained item id");
++
++        assert!(id.starts_with(CHATTY_RETAINED_DEVELOPER_CONTEXT_ITEM_ID_PREFIX));
++        assert_eq!(id.len(), 51);
++        assert!(id.len() <= OPENAI_RESPONSE_ITEM_ID_MAX_BYTES);
++    }
++
++    #[test]
++    fn request_normalization_is_pair_scoped_and_deterministic() {
++        let legacy_id =
++            format!("{CHATTY_RETAINED_DEVELOPER_CONTEXT_LEGACY_ITEM_ID_PREFIX}{UUID_SUFFIX}");
++        assert_eq!(legacy_id.len(), 74);
++        let unrelated_id = format!("external_{}", "x".repeat(70));
++        let mut items = vec![
++            message("developer", "retained", Some(&legacy_id)),
++            message("user", "prompt", None),
++            message("developer", "external", Some(&unrelated_id)),
++            message("user", "other prompt", None),
++        ];
++
++        normalize_legacy_chatty_retained_developer_context_ids(&mut items);
++
++        let expected_id =
++            format!("{CHATTY_RETAINED_DEVELOPER_CONTEXT_ITEM_ID_PREFIX}{UUID_SUFFIX}");
++        assert_eq!(
++            items[0].id().map(ResponseItemId::as_str),
++            Some(expected_id.as_str())
++        );
++        assert_eq!(items[0].id().map(|id| id.len()), Some(51));
++        assert_eq!(
++            items[2].id().map(ResponseItemId::as_str),
++            Some(unrelated_id.as_str())
++        );
++    }
++}
+diff --git a/codex-rs/core/src/context_manager/history.rs b/codex-rs/core/src/context_manager/history.rs
+index 2475e68..a410afa 100644
+--- a/codex-rs/core/src/context_manager/history.rs
++++ b/codex-rs/core/src/context_manager/history.rs
+@@ -952,8 +952,9 @@ impl ContextManager {
+     /// above the rolled-back turn boundary.
+     ///
+     /// `first_instruction_turn_idx` is the earliest rollback-eligible instruction-turn boundary
+-    /// in `snapshot`; the trim walk never crosses it so any session-prefix items that predate the
+-    /// first real turn survive rollback.
++    /// in `snapshot`. The trim walk crosses it only for a developer item stamped with the same
++    /// non-empty turn ID as the rolled-back user message, so unrelated session-prefix items still
++    /// survive rollback.
+     ///
+     /// `cut_idx` is the tentative slice boundary after dropping the requested number of
+     /// instruction turns, before stripping contextual pre-turn items that sit immediately above
+@@ -969,12 +970,23 @@ impl ContextManager {
+         first_instruction_turn_idx: usize,
+         mut cut_idx: usize,
+     ) -> usize {
+-        while cut_idx > first_instruction_turn_idx {
++        let rolled_back_turn_id = snapshot
++            .get(cut_idx)
++            .and_then(|envelope| envelope.item.turn_id());
++        while cut_idx > 0 {
+             match &snapshot[cut_idx - 1].item {
+-                ResponseItem::Message { role, content, .. }
+-                    if role == "developer" && is_contextual_dev_message_content(content) =>
+-                {
+-                    if has_non_contextual_dev_message_content(content) {
++                item @ ResponseItem::Message { role, content, .. } if role == "developer" => {
++                    let is_contextual = is_contextual_dev_message_content(content);
++                    let belongs_to_rolled_back_turn = rolled_back_turn_id.is_some_and(|turn_id| {
++                        item.turn_id()
++                            .is_some_and(|item_turn_id| item_turn_id == turn_id)
++                    });
++                    if !belongs_to_rolled_back_turn
++                        && (cut_idx <= first_instruction_turn_idx || !is_contextual)
++                    {
++                        break;
++                    }
++                    if is_contextual && has_non_contextual_dev_message_content(content) {
+                         // Mixed `build_initial_context` bundles are not reconstructible from
+                         // steady-state diffs once trimmed, so the next real turn must fully
+                         // reinject context instead of diffing against a stale baseline.
+@@ -983,7 +995,9 @@ impl ContextManager {
+                     cut_idx -= 1;
+                 }
+                 ResponseItem::Message { role, content, .. }
+-                    if role == "user" && is_contextual_user_message_content(content) =>
++                    if cut_idx > first_instruction_turn_idx
++                        && role == "user"
++                        && is_contextual_user_message_content(content) =>
+                 {
+                     cut_idx -= 1;
+                 }
+diff --git a/codex-rs/core/src/context_manager/history_tests.rs b/codex-rs/core/src/context_manager/history_tests.rs
+index 90eaec0..dd7cc2b 100644
+--- a/codex-rs/core/src/context_manager/history_tests.rs
++++ b/codex-rs/core/src/context_manager/history_tests.rs
+@@ -1663,6 +1663,25 @@ fn rollback_removes_assistant_sources_recorded_ahead_of_queued_input() {
+     );
+ }
+ 
++#[test]
++fn drop_last_n_user_turns_trims_same_turn_developer_context_before_first_user() {
++    let persistent_prefix = developer_msg("persistent prefix");
++    let mut retained_context = developer_msg("retained turn context");
++    retained_context.set_turn_id_if_missing("turn-1");
++    let mut first_user = user_msg("first user");
++    first_user.set_turn_id_if_missing("turn-1");
++    let mut history = create_history_with_items(vec![
++        persistent_prefix.clone(),
++        retained_context,
++        first_user,
++        assistant_msg("answer"),
++    ]);
++
++    history.drop_last_n_user_turns(/*num_turns*/ 1);
++
++    assert_eq!(raw_items(&history), vec![persistent_prefix]);
++}
++
+ #[test]
+ fn drop_last_n_user_turns_ignores_session_prefix_user_messages() {
+     let items = vec![
+diff --git a/codex-rs/core/src/hook_runtime.rs b/codex-rs/core/src/hook_runtime.rs
+index 30c4162..e3d17e7 100644
+--- a/codex-rs/core/src/hook_runtime.rs
++++ b/codex-rs/core/src/hook_runtime.rs
+@@ -710,6 +710,14 @@ pub(crate) async fn inspect_pending_input(
+             should_stop: false,
+             additional_contexts: Vec::new(),
+         },
++        TurnInput::RetainedDeveloperContext(_) => HookRuntimeOutcome {
++            should_stop: false,
++            additional_contexts: Vec::new(),
++        },
++        TurnInput::RequestOnlyDeveloperTail(_) => HookRuntimeOutcome {
++            should_stop: false,
++            additional_contexts: Vec::new(),
++        },
+     }
+ }
+ 
+@@ -768,6 +776,14 @@ pub(crate) async fn record_pending_input(
+                 .await;
+             sess.ensure_rollout_materialized(persist_context).await;
+         }
++        TurnInput::RetainedDeveloperContext(context) => {
++            let item = context.into_response_item();
++            sess.record_conversation_items(turn_context, model_info, std::slice::from_ref(&item))
++                .await;
++        }
++        TurnInput::RequestOnlyDeveloperTail(tail) => {
++            turn_context.extension_data.insert(tail);
++        }
+     }
+     record_additional_contexts(sess, turn_context, additional_contexts).await;
+ }
+diff --git a/codex-rs/core/src/session/input_queue.rs b/codex-rs/core/src/session/input_queue.rs
+index 2212dc0..32d9642 100644
+--- a/codex-rs/core/src/session/input_queue.rs
++++ b/codex-rs/core/src/session/input_queue.rs
+@@ -1,3 +1,5 @@
++use crate::context::RequestOnlyDeveloperTail;
++use crate::context::RetainedDeveloperContext;
+ use crate::state::ActiveTurn;
+ use crate::state::MailboxDeliveryPhase;
+ use crate::state::TurnState;
+@@ -45,6 +47,8 @@ pub enum TurnInput {
+     // through the in-memory queue.
+     ResponseItem(#[serde(with = "turn_input_response_item")] ResponseItemEnvelope),
+     InterAgentCommunication(InterAgentCommunication),
++    RetainedDeveloperContext(RetainedDeveloperContext),
++    RequestOnlyDeveloperTail(RequestOnlyDeveloperTail),
+ }
+ 
+ mod turn_input_response_item {
+diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
+index b88b343..a614e5b 100644
+--- a/codex-rs/core/src/session/turn.rs
++++ b/codex-rs/core/src/session/turn.rs
+@@ -900,7 +900,9 @@ fn turn_user_input(input: &[TurnInput]) -> Vec<UserInput> {
+             TurnInput::UserInput { content, .. } => Some(content.as_slice()),
+             TurnInput::ResponseItem(_)
+             | TurnInput::FunctionCallOutput(_)
+-            | TurnInput::InterAgentCommunication(_) => None,
++            | TurnInput::InterAgentCommunication(_)
++            | TurnInput::RetainedDeveloperContext(_)
++            | TurnInput::RequestOnlyDeveloperTail(_) => None,
+         })
+         .flatten()
+         .cloned()
+@@ -1237,7 +1239,9 @@ async fn track_turn_resolved_config_analytics(
+                     TurnInput::UserInput { content, .. } => Some(content.as_slice()),
+                     TurnInput::ResponseItem(_)
+                     | TurnInput::FunctionCallOutput(_)
+-                    | TurnInput::InterAgentCommunication(_) => None,
++                    | TurnInput::InterAgentCommunication(_)
++                    | TurnInput::RetainedDeveloperContext(_)
++                    | TurnInput::RequestOnlyDeveloperTail(_) => None,
+                 })
+                 .flatten()
+                 .filter(|item| {
+@@ -1638,6 +1642,12 @@ async fn run_sampling_request(
+         sess.services
+             .executed_tool_calls
+             .attach_to_prompt(&mut prompt_input, &mut executed_tool_calls_by_output);
++        if let Some(tail) = turn_context
++            .extension_data
++            .get::<crate::context::RequestOnlyDeveloperTail>()
++        {
++            prompt_input.push(ContextualUserFragment::into(tail.as_ref().clone()));
++        }
+         let mut prompt = build_prompt(
+             prompt_input,
+             step_context.as_ref(),
+diff --git a/codex-rs/core/src/session/turn_input.rs b/codex-rs/core/src/session/turn_input.rs
+index d9a5c6a..4814a97 100644
+--- a/codex-rs/core/src/session/turn_input.rs
++++ b/codex-rs/core/src/session/turn_input.rs
+@@ -18,6 +18,7 @@ use super::session::SessionSettingsUpdate;
+ use super::thread_settings;
+ use super::turn_context::NewTurnContextOptions;
+ use super::turn_context::TurnContext;
++use crate::context::PrivateDeveloperContext;
+ use crate::state::ActiveTurn;
+ use crate::state::TurnState;
+ use crate::tasks::RegularTask;
+@@ -29,6 +30,8 @@ use codex_protocol::error::CodexErr;
+ use codex_protocol::error::Result as CodexResult;
+ use codex_protocol::models::ResponseItem;
+ use codex_protocol::protocol::AdditionalContextEntry;
++use codex_protocol::protocol::CHATTY_REQUEST_ONLY_DEVELOPER_TAIL_KEY;
++use codex_protocol::protocol::CHATTY_RETAINED_DEVELOPER_CONTEXT_KEY;
+ use codex_protocol::protocol::CodexErrorInfo;
+ use codex_protocol::protocol::ErrorEvent;
+ use codex_protocol::protocol::Event;
+@@ -282,7 +285,7 @@ async fn start_or_steer(
+         mut input,
+         thread_settings,
+         start,
+-        additional_context,
++        mut additional_context,
+         responsesapi_client_metadata,
+         ..
+     } = request;
+@@ -300,6 +303,11 @@ async fn start_or_steer(
+             ));
+         }
+     };
++    let private_developer_context = take_private_developer_context(
++        &mut additional_context,
++        has_explicit_input,
++        /*allow_private*/ true,
++    )?;
+     let settings = PreparedTurnInputSettings::prepare(session, thread_settings, start).await?;
+     match session
+         .steer_input(
+@@ -309,6 +317,7 @@ async fn start_or_steer(
+             settings.required_active_final_output_json_schema(),
+             responsesapi_client_metadata.clone(),
+             origin,
++            private_developer_context.clone(),
+         )
+         .await
+     {
+@@ -357,10 +366,16 @@ async fn start_or_steer(
+                 turn_context.session_telemetry.user_prompt(content);
+             }
+             let mut task_input = merge_additional_context_input(session, additional_context).await;
++            if let Some(context) = private_developer_context.retained {
++                task_input.push(TurnInput::RetainedDeveloperContext(context));
++            }
+             if has_explicit_input {
+                 task_input
+                     .push(pending_turn_input(session, input, &turn_context.sub_id, origin).await);
+             }
++            if let Some(tail) = private_developer_context.request_only_tail {
++                task_input.push(TurnInput::RequestOnlyDeveloperTail(tail));
++            }
+             session
+                 .spawn_task(turn_context, task_input, RegularTask::new())
+                 .await;
+@@ -387,11 +402,18 @@ async fn start_if_idle(
+         input,
+         thread_settings,
+         start,
+-        additional_context,
++        mut additional_context,
+         responsesapi_client_metadata,
+         ..
+     } = request;
+     let origin = UserInputOrigin::from_turn_trigger(start.turn_trigger.as_deref());
++    let has_explicit_user_input =
++        matches!(&input, SubmittedTurnInput::UserInput { content, .. } if !content.is_empty());
++    let private_developer_context = take_private_developer_context(
++        &mut additional_context,
++        has_explicit_user_input,
++        /*allow_private*/ true,
++    )?;
+     if session.input_queue.has_trigger_turn_mailbox_items().await {
+         return Ok(TurnInputSubmission::NotSubmitted {
+             reason: NotSubmittedReason::PendingTriggerTurn,
+@@ -493,7 +515,13 @@ async fn start_if_idle(
+             if let SubmittedTurnInput::UserInput { content, .. } = &input {
+                 turn_context.session_telemetry.user_prompt(content);
+             }
++            if let Some(context) = private_developer_context.retained {
++                task_input.push(TurnInput::RetainedDeveloperContext(context));
++            }
+             task_input.push(pending_turn_input(session, input, &turn_context.sub_id, origin).await);
++            if let Some(tail) = private_developer_context.request_only_tail {
++                task_input.push(TurnInput::RequestOnlyDeveloperTail(tail));
++            }
+         }
+         TurnStartKind::Automatic | TurnStartKind::Recovery => {
+             // Empty automatic user input resumes sampling without a new message.
+@@ -528,7 +556,7 @@ async fn steer(
+         mut input,
+         thread_settings,
+         start,
+-        additional_context,
++        mut additional_context,
+         responsesapi_client_metadata,
+         ..
+     } = request;
+@@ -538,6 +566,11 @@ async fn steer(
+             "only user input can steer a turn".to_string(),
+         ));
+     }
++    let private_developer_context = take_private_developer_context(
++        &mut additional_context,
++        /*has_explicit_user_input*/ true,
++        /*allow_private*/ false,
++    )?;
+     let settings = PreparedTurnInputSettings::prepare(session, thread_settings, start).await?;
+     match session
+         .steer_input(
+@@ -547,6 +580,7 @@ async fn steer(
+             settings.required_active_final_output_json_schema(),
+             responsesapi_client_metadata,
+             origin,
++            private_developer_context,
+         )
+         .await
+     {
+@@ -637,6 +671,7 @@ impl Session {
+         required_final_output_json_schema: Option<&Value>,
+         responsesapi_client_metadata: Option<HashMap<String, String>>,
+         origin: UserInputOrigin,
++        private_developer_context: PrivateDeveloperContext,
+     ) -> Result<String, NotSubmittedReason> {
+         let mut active = self.active_turn.lock().await;
+         let Some(active_turn) = active.as_mut() else {
+@@ -708,7 +743,13 @@ impl Session {
+             }
+             input => pending_turn_input(self, input.clone(), active_turn_id, origin).await,
+         };
++        if let Some(context) = private_developer_context.retained {
++            pending_input.push(TurnInput::RetainedDeveloperContext(context));
++        }
+         pending_input.push(input);
++        if let Some(tail) = private_developer_context.request_only_tail {
++            pending_input.push(TurnInput::RequestOnlyDeveloperTail(tail));
++        }
+         self.input_queue
+             .extend_pending_input_and_accept_mailbox_delivery_for_turn_state(
+                 active_turn.turn_state.as_ref(),
+@@ -719,6 +760,27 @@ impl Session {
+     }
+ }
+ 
++fn take_private_developer_context(
++    additional_context: &mut BTreeMap<String, AdditionalContextEntry>,
++    has_explicit_user_input: bool,
++    allow_private: bool,
++) -> CodexResult<PrivateDeveloperContext> {
++    let has_private = additional_context.contains_key(CHATTY_RETAINED_DEVELOPER_CONTEXT_KEY)
++        || additional_context.contains_key(CHATTY_REQUEST_ONLY_DEVELOPER_TAIL_KEY);
++    if has_private && !allow_private {
++        return Err(CodexErr::InvalidRequest(
++            "private Chatty developer context keys are only supported on turn/start".to_string(),
++        ));
++    }
++    if has_private && !has_explicit_user_input {
++        return Err(CodexErr::InvalidRequest(
++            "private Chatty developer context requires non-empty turn/start input".to_string(),
++        ));
++    }
++    PrivateDeveloperContext::take_from_additional_context(additional_context)
++        .map_err(CodexErr::InvalidRequest)
++}
++
+ async fn merge_additional_context_input(
+     session: &Session,
+     additional_context: BTreeMap<String, AdditionalContextEntry>,
+diff --git a/codex-rs/core/src/tasks/review.rs b/codex-rs/core/src/tasks/review.rs
+index 2435922..1a56e15 100644
+--- a/codex-rs/core/src/tasks/review.rs
++++ b/codex-rs/core/src/tasks/review.rs
+@@ -69,7 +69,9 @@ impl SessionTask for ReviewTask {
+                 TurnInput::UserInput { mut content, .. } => user_input.append(&mut content),
+                 TurnInput::ResponseItem(_)
+                 | TurnInput::FunctionCallOutput(_)
+-                | TurnInput::InterAgentCommunication(_) => {}
++                | TurnInput::InterAgentCommunication(_)
++                | TurnInput::RetainedDeveloperContext(_)
++                | TurnInput::RequestOnlyDeveloperTail(_) => {}
+             }
+         }
+ 
+diff --git a/codex-rs/protocol/src/protocol.rs b/codex-rs/protocol/src/protocol.rs
+index abc4e90..683fe36 100644
+--- a/codex-rs/protocol/src/protocol.rs
++++ b/codex-rs/protocol/src/protocol.rs
+@@ -576,6 +576,25 @@ pub enum AdditionalContextKind {
+     Application,
+ }
+ 
++/// Reserved private `turn/start.additionalContext` key for retained pre-user developer context.
++#[doc(hidden)]
++pub const CHATTY_RETAINED_DEVELOPER_CONTEXT_KEY: &str =
++    "chatty.private.retained_developer_context.v1";
++
++/// Reserved private `turn/start.additionalContext` key for a request-only developer tail.
++///
++/// The app server accepts this key only on `turn/start`. Core removes it before merging normal
++/// additional context so the value never enters durable conversation history.
++#[doc(hidden)]
++pub const CHATTY_REQUEST_ONLY_DEVELOPER_TAIL_KEY: &str =
++    "chatty.private.request_only_developer_tail.v1";
++
++/// Hard cap for each private Chatty developer context payload.
++///
++/// This matches the repository's four-bytes-per-token estimator at 10,000 tokens.
++#[doc(hidden)]
++pub const CHATTY_PRIVATE_DEVELOPER_CONTEXT_MAX_BYTES: usize = 40_000;
++
+ /// Client-supplied context keyed by an opaque source identifier.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct AdditionalContextEntry {
+-- 
+2.43.0
+

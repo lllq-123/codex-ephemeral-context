@@ -1,0 +1,10 @@
+Codex Ephemeral Context
+Copyright 2026 lllq-123 and contributors
+
+This project contains modifications to OpenAI Codex, which is licensed under
+the Apache License, Version 2.0. Upstream attribution is preserved in
+UPSTREAM-NOTICE. Patch files retain their original author headers and context.
+
+The changes in patches/ implement additional context lifetimes, local
+compaction handling, and legacy rollback compatibility. They are community
+modifications, not an official OpenAI release or supported public API.

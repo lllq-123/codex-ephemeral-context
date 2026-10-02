@@ -1,0 +1,187 @@
+From 950d50c722680cba32f58e48f83bacff4ff19976 Mon Sep 17 00:00:00 2001
+From: Chatty Codex Builder <chatty-codex-builder@localhost>
+Date: Mon, 24 Aug 2026 12:28:24 +0800
+Subject: [PATCH 2/3] chatty: preserve stable context through local compaction
+
+---
+ codex-rs/core/src/compact.rs       | 27 ++++++++++-
+ codex-rs/core/src/compact_tests.rs | 72 ++++++++++++++++++++++++++----
+ 2 files changed, 90 insertions(+), 9 deletions(-)
+
+diff --git a/codex-rs/core/src/compact.rs b/codex-rs/core/src/compact.rs
+index fb8e0e2..7d176dd 100644
+--- a/codex-rs/core/src/compact.rs
++++ b/codex-rs/core/src/compact.rs
+@@ -54,6 +54,7 @@ use tracing::error;
+ pub use codex_prompts::SUMMARIZATION_PROMPT;
+ pub use codex_prompts::SUMMARY_PREFIX;
+ const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
++const CHATTY_STABLE_CONTEXT_PREFIX: &str = "<CHATTY_STABLE_CONTEXT abi=\"1\"";
+ 
+ /// Controls whether compaction replacement history must include initial context.
+ ///
+@@ -355,9 +356,10 @@ async fn run_compact_task_inner_impl(
+         get_last_assistant_message_from_turn(history_snapshot.raw_items()).unwrap_or_default()
+     };
+     let summary_text = format!("{SUMMARY_PREFIX}\n{summary_suffix}");
++    let stable_context = collect_chatty_stable_context(history_items);
+     let user_messages = collect_annotated_user_messages(history_items);
+ 
+-    let mut new_history = build_compacted_history(Vec::new(), &user_messages, &summary_text);
++    let mut new_history = build_compacted_history(stable_context, &user_messages, &summary_text);
+     if let Some(summary_item) = new_history.last_mut() {
+         // This replacement history skips `record_conversation_items`; only the appended summary
+         // belongs to this compaction turn.
+@@ -547,6 +549,29 @@ pub(crate) struct CompactedUserMessage<'a> {
+     harness_metadata: Option<&'a CodexHarnessMetadata>,
+ }
+ 
++fn collect_chatty_stable_context(items: &[ResponseItemEnvelope]) -> Vec<ResponseItemEnvelope> {
++    items
++        .iter()
++        .find(|envelope| {
++            let ResponseItem::Message {
++                role,
++                content,
++                phase: None,
++                ..
++            } = &envelope.item
++            else {
++                return false;
++            };
++            let [ContentItem::InputText { text }] = content.as_slice() else {
++                return false;
++            };
++            role == "developer" && text.starts_with(CHATTY_STABLE_CONTEXT_PREFIX)
++        })
++        .cloned()
++        .into_iter()
++        .collect()
++}
++
+ #[cfg(test)]
+ pub(crate) fn collect_user_messages(items: &[ResponseItem]) -> Vec<CompactedUserMessage<'_>> {
+     items
+diff --git a/codex-rs/core/src/compact_tests.rs b/codex-rs/core/src/compact_tests.rs
+index 50b0904..7505ad2 100644
+--- a/codex-rs/core/src/compact_tests.rs
++++ b/codex-rs/core/src/compact_tests.rs
+@@ -263,8 +263,20 @@ fn legacy_retained_developer_message(text: &str, turn_id: &str) -> ResponseItem
+     item
+ }
+ 
+-fn message_text(item: &ResponseItem) -> Option<String> {
+-    let ResponseItem::Message { content, .. } = item else {
++fn stable_developer_message(text: &str) -> ResponseItem {
++    ResponseItem::Message {
++        id: None,
++        role: "developer".to_string(),
++        content: vec![ContentItem::InputText {
++            text: text.to_string(),
++        }],
++        phase: None,
++        internal_chat_message_metadata_passthrough: None,
++    }
++}
++
++fn message_text(envelope: &ResponseItemEnvelope) -> Option<String> {
++    let ResponseItem::Message { content, .. } = &envelope.item else {
+         return None;
+     };
+     content_items_to_text(content)
+@@ -380,6 +392,7 @@ fn collect_annotated_user_messages_extracts_user_text_only(
+     assert_eq!(
+         collected,
+         vec![CompactedUserMessage {
++            retained_developer_context: None,
+             message: expected_text.to_owned(),
+             original: &items[0].item,
+             harness_metadata: items[0].metadata.as_ref(),
+@@ -476,7 +489,7 @@ fn local_compaction_keeps_retained_context_adjacent_to_selected_user() {
+     let history = build_compacted_history(Vec::new(), &collected, &summary_text);
+     let history = insert_initial_context_before_last_real_user_or_summary(
+         history,
+-        vec![ResponseItem::Message {
++        vec![ResponseItemEnvelope::new(ResponseItem::Message {
+             id: None,
+             role: "developer".to_string(),
+             content: vec![ContentItem::InputText {
+@@ -484,7 +497,7 @@ fn local_compaction_keeps_retained_context_adjacent_to_selected_user() {
+             }],
+             phase: None,
+             internal_chat_message_metadata_passthrough: None,
+-        }],
++        })],
+     );
+ 
+     assert_eq!(
+@@ -496,10 +509,11 @@ fn local_compaction_keeps_retained_context_adjacent_to_selected_user() {
+             summary_text,
+         ]
+     );
+-    assert_eq!(history[1].turn_id(), Some("turn-1"));
+-    assert_eq!(history[2].turn_id(), Some("turn-1"));
++    assert_eq!(history[1].item.turn_id(), Some("turn-1"));
++    assert_eq!(history[2].item.turn_id(), Some("turn-1"));
+     assert!(
+         history[1]
++            .item
+             .id()
+             .is_some_and(|id| id.starts_with(CHATTY_RETAINED_DEVELOPER_CONTEXT_ITEM_ID_PREFIX))
+     );
+@@ -519,8 +533,50 @@ fn local_compaction_keeps_legacy_retained_context_adjacent_to_selected_user() {
+         history.iter().filter_map(message_text).collect::<Vec<_>>(),
+         vec!["legacy retained context", "legacy selected user", "SUMMARY"]
+     );
+-    assert_eq!(history[0].turn_id(), Some("turn-legacy"));
+-    assert_eq!(history[1].turn_id(), Some("turn-legacy"));
++    assert_eq!(history[0].item.turn_id(), Some("turn-legacy"));
++    assert_eq!(history[1].item.turn_id(), Some("turn-legacy"));
++}
++
++#[test]
++fn local_compaction_keeps_chatty_stable_context_at_history_start() {
++    let stable = "<CHATTY_STABLE_CONTEXT abi=\"1\">stable</CHATTY_STABLE_CONTEXT>";
++    let items = vec![
++        stable_developer_message(stable),
++        retained_developer_message("retained context", "turn-1"),
++        message_with_turn_id("user", "selected user", "turn-1"),
++    ];
++
++    let collected = collect_user_messages(&items);
++    let summary_text = format!("{SUMMARY_PREFIX}\nsummary");
++    let annotated_items = items
++        .iter()
++        .cloned()
++        .map(ResponseItemEnvelope::new)
++        .collect::<Vec<_>>();
++    let history = build_compacted_history(
++        collect_chatty_stable_context(&annotated_items),
++        &collected,
++        &summary_text,
++    );
++    let history = insert_initial_context_before_last_real_user_or_summary(
++        history,
++        vec![ResponseItemEnvelope::new(stable_developer_message(
++            "canonical initial context",
++        ))],
++    );
++
++    assert_eq!(
++        history.iter().filter_map(message_text).collect::<Vec<_>>(),
++        vec![
++            stable.to_string(),
++            "canonical initial context".to_string(),
++            "retained context".to_string(),
++            "selected user".to_string(),
++            summary_text,
++        ]
++    );
++    assert_eq!(history[2].item.turn_id(), Some("turn-1"));
++    assert_eq!(history[3].item.turn_id(), Some("turn-1"));
+ }
+ 
+ #[test]
+-- 
+2.43.0
+

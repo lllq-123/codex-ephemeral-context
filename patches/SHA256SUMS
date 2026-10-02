@@ -1,0 +1,4 @@
+a2147e4eb65a49bced3b3d9636aac72f9db7df48da6e70a79baf1ff2db1e113e  0001-chatty-add-retained-context-and-request-only-tail.patch
+221b05478c3a22d925ede774e9c750f5ac8b195b526d03f54892024fc93550f9  0002-chatty-preserve-stable-context-through-local-compaction.patch
+c414e59feeb172f5a77b53a1d098ee8100a2b7d4459adb60e2e23da6f923b8b0  0003-chatty-force-local-compaction.patch
+f5cd812811bdc5eb0d00b4dc2855e28b486f814efa3bac1d2e74e8d65e7c4b94  0004-chatty-restore-legacy-rollback-rpc.patch
