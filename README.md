@@ -4,7 +4,26 @@
 
 [English](README.en.md) · [验证说明](VERIFICATION.md) · [离线探针](examples/README.md)
 
-这是面向 **Codex app-server 集成开发者**的社区源码补丁集，固定基于 `rust-v0.159.2`。它来自实际运行的实现，但不是官方功能、插件或通用 hook；原版 Codex 不提供这里定义的语义。其他版本需重新移植和验证，不能直接套用。当前发布源码与复现方法，不提供预编译程序。
+面向 **Codex app-server 集成开发者**的社区项目。现在有两种用法。
+
+| 使用场景 | 选哪条路 | 实测范围 |
+|---|---|---|
+| 应用能控制发给模型的请求，希望直接使用官方程序 | [免编译 Python 适配器](#stock)，实验性 | 原版 0.177.3、0.179.0 |
+| 需要原生历史配对、本地压缩和旧版撤回 | [原有 Rust 补丁](#patched) | 仅限 `rust-v0.159.2` |
+
+<a id="stock"></a>
+## 免编译快速体验
+
+在仓库根目录运行，需要 Python 3.10+ 和一个本地 Codex 可执行文件。示例使用回环模拟模型、合成数据和独立临时目录，无需登录或模型额度。
+
+```bash
+python3 examples/stock_probe.py --codex /path/to/codex
+python3 -m unittest discover -s tests -v
+```
+
+[适配器](ephemeral_context.py) 只依赖 Python 标准库。它在应用掌握的模型请求通道里工作，仅读写内存中的请求副本。应用通过独立控制通道提供本轮提醒。不要把提醒交给 `turn/start.additionalContext`，否则它会进入官方历史。仅靠终端插件或普通 hook 无法接入这个示例。
+
+看[接线示例](examples/adapter.md)了解如何处理工具续轮、WebSocket 增量、撤回与冷恢复。公开版不包含登录、转发服务、私人配置或预编译文件。只使用你有权控制的请求通道。
 
 ## 解决什么
 
@@ -15,7 +34,7 @@
 | 内容 | 当前请求 | 后续历史 |
 |---|---|---|
 | **request-only tail**：临时提醒 | 以 developer 消息追加到请求副本末尾 | 不保留；下一轮由调用方提供新值或省略 |
-| **retained context**：与这一条用户消息绑定的背景 | 以 developer 消息放在当前 user 前 | 与 user 一起保存、撤回，并作为一组参与本地压缩 |
+| **retained context**：与这一条用户消息绑定的背景 | 以 developer 消息放在当前 user 前 | 适配器按用户消息 ID 重建，持久化由应用管理。Rust 补丁在原生历史中配对 |
 
 最简调用只需 tail；retained 是可选的。第一次采样的结构是：
 
@@ -27,7 +46,8 @@
 
 **“阅后即焚”描述的是模型上下文的生命周期，不是安全擦除。** tail 会发给模型提供商；调用方日志、模型回复或工具参数仍可能记录或复述它。它不是秘密传输功能。
 
-## 如何调用
+<a id="patched"></a>
+## Rust 补丁版调用方法
 
 先按[官方 app-server 生命周期](https://learn.chatgpt.com/docs/app-server#lifecycle-overview)完成 `initialize` → `initialized` → `thread/start`（或 `thread/resume`），然后向**打过本仓库补丁的程序**发送：
 
@@ -119,6 +139,6 @@ bash scripts/build.sh ../codex-context-source \
 
 ## 许可与署名
 
-本仓库教程、脚本与补丁以 [Apache-2.0](LICENSE) 发布。补丁包含上游 Codex 的代码上下文，保留 [NOTICE](NOTICE) 与 [UPSTREAM-NOTICE](UPSTREAM-NOTICE)。官方 host 由使用者从上游取得，本仓库不分发二进制。
+本仓库适配器、教程、脚本与补丁以 [Apache-2.0](LICENSE) 发布。补丁包含上游 Codex 的代码上下文，保留 [NOTICE](NOTICE) 与 [UPSTREAM-NOTICE](UPSTREAM-NOTICE)。官方 host 由使用者从上游取得，本仓库不分发二进制。
 
 由 [lllq-123](https://github.com/lllq-123) 与 Chatty / Codex 整理发布。社区项目，与 OpenAI 无官方隶属关系。

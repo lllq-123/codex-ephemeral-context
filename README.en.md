@@ -4,7 +4,26 @@ Give Codex a temporary reminder for the current turn without carrying it into th
 
 [中文](README.md) · [Verification](VERIFICATION.md) · [Offline probe](examples/README.md)
 
-This is a community source patch set for **Codex app-server integrators**, pinned to `rust-v0.159.2`. It is derived from a running implementation, but is not an official feature, plugin, or generic hook. Stock Codex does not implement the semantics defined here. Other versions require a new port and verification. This repository ships source and reproduction instructions, not binaries.
+This community project offers two paths for **Codex app-server integrators**.
+
+| What you control or need | Approach | Tested versions |
+|---|---|---|
+| Your application owns the model request path and you want to run an official binary | [Experimental Python adapter](#stock), no Codex build | Stock 0.177.3 and 0.179.0 |
+| Native history pairing, local compaction and legacy rollback | [Original Rust patches](#patched) | Only `rust-v0.159.2` |
+
+<a id="stock"></a>
+## Try the adapter without building Codex
+
+From the repository root, use Python 3.10+ and a local Codex executable. The probe uses a loopback mock, synthetic data and a separate temporary home. No account or model quota is required.
+
+```bash
+python3 examples/stock_probe.py --codex /path/to/codex
+python3 -m unittest discover -s tests -v
+```
+
+The [adapter](ephemeral_context.py) uses only the standard library. It operates on in-memory request copies in a model transport you control. Supply the tail through a separate trusted channel. Passing it in `turn/start.additionalContext` would instead save it in stock history. Installing a CLI plugin or a regular hook alone cannot provide this integration.
+
+See the [integration example](examples/adapter.md) for tool follow-ups, WebSocket deltas, rollback and cold resume. This distribution excludes login handling, a forwarding service, private configuration and prebuilt binaries. Use only a request path you are authorized to control.
 
 ## Two context lifetimes
 
@@ -13,7 +32,7 @@ Applications often supply a current mode, short reminder, or UI state every turn
 | Context | Current request | Subsequent history |
 |---|---|---|
 | **Request-only tail** | Developer message at the end of the request clone | Not retained; provide a new value next turn or omit it |
-| **Retained context** | Developer message immediately before the current user | Saved with that user, rolled back together, and treated as one local-compaction unit |
+| **Retained context** | Developer message immediately before the current user | The adapter rebuilds pairs by user item ID with application-managed persistence. The Rust patches pair items in native history |
 
 Retained context is optional. The first sampling request looks like:
 
@@ -25,6 +44,7 @@ Tool calls and results continue to enter real history. Each later sampling reque
 
 **Ephemeral means a context lifetime, not secure deletion.** The tail is sent to the model provider. Application logs, model replies, and tool arguments can still record or repeat it. This is not a secret-delivery feature.
 
+<a id="patched"></a>
 ## Calling the patched app-server
 
 Follow the [official app-server lifecycle](https://learn.chatgpt.com/docs/app-server#lifecycle-overview): `initialize`, `initialized`, then `thread/start` or `thread/resume`. Send the following to a binary **built with this patch set**:
@@ -117,6 +137,6 @@ For Claude Code, see the separate [claude-code-ephemeral-reminders](https://gith
 
 ## License and credits
 
-The tutorials, scripts, and patches in this repository are released under [Apache-2.0](LICENSE). Patches contain upstream Codex context; preserve [NOTICE](NOTICE) and [UPSTREAM-NOTICE](UPSTREAM-NOTICE). Users obtain the official host from upstream; no binaries are distributed here.
+The adapter, tutorials, scripts, and patches in this repository are released under [Apache-2.0](LICENSE). Patches contain upstream Codex context; preserve [NOTICE](NOTICE) and [UPSTREAM-NOTICE](UPSTREAM-NOTICE). Users obtain the official host from upstream; no binaries are distributed here.
 
 Published by [lllq-123](https://github.com/lllq-123) with Chatty / Codex. This community project is not affiliated with OpenAI.

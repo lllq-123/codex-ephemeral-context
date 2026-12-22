@@ -1,9 +1,41 @@
 # Verification and limits
 
+## Stock adapter · 2026-12-22
+
+The [new probe](examples/stock_probe.py) ran on Linux x86_64 in a loopback-only
+network namespace with separate temporary homes, dummy credentials and no
+external model service. See the [machine-readable summaries](examples/stock-proof.json).
+
+| Official Codex CLI | Completed turns | HTTP model requests | Reminder order | Retained pair in rollout |
+|---|---:|---:|---|---|
+| 0.177.3 | 3 | 3 | A, B, omitted | Yes |
+| 0.179.0 | 3 | 3 | A, B, omitted | Yes |
+
+Each raw request excluded both reminders. The adapter put the current reminder
+last on the projected request, exactly once. The third request and the saved
+rollout contained neither reminder. The local mock inspected the projected input
+and returned scripted SSE events. The probe itself does not enforce an OS-level
+network sandbox. No proxy or login service ships with this project.
+
+All 20 [standard-library tests](tests/test_adapter.py) passed. They include
+synthetic WebSocket deltas, tool follow-ups, replay, late and concurrent
+requests, missing bindings and application-managed restore. These tests do
+not cover every Responses event, a real provider or native compaction.
+
+In a **separate** exploratory timing run with an earlier integration and synthetic
+prompts, a patched 0.177.3 client and a stock 0.179.0 client with an adapter each
+sent three short turns. Turns two and three each had 73 uncached input tokens
+in both runs (about 99.16% cached). The integration used a private transport
+and is outside the public probe. One thread per variant cannot establish a
+cache, cost or latency guarantee. The public adapter reconstructs full input,
+which can increase bandwidth relative to forwarding incremental frames.
+
+## Original Rust patch release · 0.159.2
+
 Release preparation: **2026-10-02**. Upstream base: Codex `0.159.2`, commit
 `ff6aec96948b70d94983af2641a6b67c94faeff5`.
 
-## Evidence produced for this publication
+### Evidence produced for the original patch publication
 
 - Cloned the official pinned tag into a new source tree, verified the commit,
   and successfully checked/applied all four patches in order.
@@ -31,7 +63,7 @@ The ordinary-next-turn test is useful because the existing Rust integration
 test rolls back before its later turn. It independently covers the no-cleanup
 case without assuming that rollback caused the old tail to disappear.
 
-## Earlier verification of the same patch bytes
+### Earlier verification of the same patch bytes
 
 The maintainer's deployment record dated 2026-09-30 records these passing
 targeted Rust tests:

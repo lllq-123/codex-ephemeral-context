@@ -1,0 +1,52 @@
+[
+  {
+    "app_server_stopped": true,
+    "codex_version": "0.177.3",
+    "fake_auth_only": true,
+    "isolated_temporary_state": true,
+    "not_covered": [
+      "websocket",
+      "retry",
+      "tool_continuation",
+      "rollback",
+      "resume",
+      "compaction",
+      "secure_erasure"
+    ],
+    "passed": true,
+    "projected_tail_last": true,
+    "raw_requests_exclude_tails": true,
+    "responses_requests": 3,
+    "retained_before_user": true,
+    "retained_persists": true,
+    "rollout_excludes_tails": true,
+    "tail_replacement_and_omission": true,
+    "transport": "http",
+    "turns": 3
+  },
+  {
+    "app_server_stopped": true,
+    "codex_version": "0.179.0",
+    "fake_auth_only": true,
+    "isolated_temporary_state": true,
+    "not_covered": [
+      "websocket",
+      "retry",
+      "tool_continuation",
+      "rollback",
+      "resume",
+      "compaction",
+      "secure_erasure"
+    ],
+    "passed": true,
+    "projected_tail_last": true,
+    "raw_requests_exclude_tails": true,
+    "responses_requests": 3,
+    "retained_before_user": true,
+    "retained_persists": true,
+    "rollout_excludes_tails": true,
+    "tail_replacement_and_omission": true,
+    "transport": "http",
+    "turns": 3
+  }
+]

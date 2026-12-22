@@ -1,4 +1,10 @@
-# Offline request probe
+# Offline request probes
+
+For an **unmodified Codex 0.177.3 or 0.179.0**, use
+[stock_probe.py](stock_probe.py) with Python 3.10+. Start with the
+[adapter guide](adapter.md) and [recorded results](stock-proof.json).
+
+## Original patch probe · 0.159.2
 
 Python 3.9+ and a patched Codex executable are required. Keep the matching
 `codex-code-mode-host` executable beside `codex`. No Python packages, login,
